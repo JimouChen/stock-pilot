@@ -1,0 +1,18 @@
+{
+  "rank_size": 100,
+  "max_price_exclusive": 50.0,
+  "min_history_days": 20,
+  "min_listing_days": 60,
+  "min_auction_amount": 5000000,
+  "min_average_amount_20d": 50000000,
+  "min_float_market_cap": 1000000000,
+  "min_total_score": 60.0,
+  "min_auction_score": 45.0,
+  "min_sector_score": 40.0,
+  "request_timeout_seconds": 8.0,
+  "request_retries": 2,
+  "history_concurrency": 12,
+  "quote_batch_size": 80,
+  "manual_max_quote_age_seconds": 120,
+  "auto_latest_quote_time": "09:29:30"
+}
