@@ -10,8 +10,8 @@ from .service import StockPilot
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="A 股双人气榜竞价/盘中选股")
-    parser.add_argument("--mode", choices=("auto", "manual"), default="manual")
+    parser = argparse.ArgumentParser(description="A 股双人气榜竞价/盘中选股与收盘复盘")
+    parser.add_argument("--mode", choices=("auto", "manual", "review"), default="manual")
     parser.add_argument("--config", type=Path, help="JSON 配置文件路径")
     parser.add_argument("--email", action="store_true", help="将本次结果发送到配置邮箱")
     return parser

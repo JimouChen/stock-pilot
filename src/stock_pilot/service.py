@@ -13,6 +13,7 @@ from .providers import SHANGHAI, DataSourceError, MarketDataProvider
 from .scoring import completed_bars, score_stock
 
 MAIN_BOARD_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
+MODES = ("auto", "manual", "review")
 
 
 class StockPilot:
@@ -23,8 +24,8 @@ class StockPilot:
         self.clock = clock or (lambda: datetime.now(SHANGHAI))
 
     async def screen(self, mode: str = "manual") -> ScreeningResult:
-        if mode not in {"auto", "manual"}:
-            raise ValueError("mode 必须是 auto 或 manual")
+        if mode not in MODES:
+            raise ValueError(f"mode 必须是 {'、'.join(MODES)}")
         started_at = self.clock()
         result = ScreeningResult(
             mode=mode,
@@ -45,6 +46,13 @@ class StockPilot:
                 if started_at.weekday() >= 5 or chinese_calendar.is_holiday(started_at.date()):
                     result.skipped_reason = "周末或法定节假日休市"
                     return result
+            if mode == "review":
+                if started_at.time() < self.settings.review_earliest_time:
+                    result.fatal_error = "收盘复盘需在 15:00 收盘后执行，不使用盘中数据回算"
+                    return result
+                if started_at.weekday() >= 5 or chinese_calendar.is_holiday(started_at.date()):
+                    result.skipped_reason = "周末或法定节假日休市"
+                    return result
             async with MarketDataProvider(self.settings) as provider:
                 east, ths, index_history, industries = await asyncio.gather(
                     provider.eastmoney_ranks(),
@@ -60,6 +68,8 @@ class StockPilot:
                 if not index_history or index_history[-1].date != started_at.date():
                     if mode == "auto":
                         result.fatal_error = "交易日指数行情尚未发布，无法确认当日数据"
+                    elif mode == "review":
+                        result.fatal_error = "交易日收盘行情尚未发布，无法进行收盘复盘"
                     else:
                         result.skipped_reason = "非 A 股交易日或当日行情尚未发布"
                     return result
@@ -113,7 +123,8 @@ class StockPilot:
                         peers=peer_by_industry[quote.industry],
                         concept_peers=concept_peers,
                         index_history=index_history,
-                        intraday=mode == "manual" and started_at.time() >= time(9, 30),
+                        intraday=mode == "review"
+                        or (mode == "manual" and started_at.time() >= time(9, 30)),
                     )
                     rejection = self._score_rejection(candidate)
                     if rejection:
@@ -170,10 +181,15 @@ class StockPilot:
             stamp.time() < time(9, 25) for stamp in quote.source_times.values()
         ):
             return "竞价数据未更新"
+        if mode == "review" and any(
+            stamp.time() < time(14, 55) for stamp in quote.source_times.values()
+        ):
+            return "收盘行情未更新"
         if any(
-            stamp.date() != now.date()
-            or (now - stamp).total_seconds() < -30
-            or abs((now - stamp).total_seconds()) > self._max_quote_age(mode)
+            stamp.date() != now.date() or (now - stamp).total_seconds() < -30
+            for stamp in quote.source_times.values()
+        ) or any(
+            abs((now - stamp).total_seconds()) > self._max_quote_age(mode)
             for stamp in quote.source_times.values()
         ):
             return "行情过期或时间异常"
@@ -211,6 +227,8 @@ class StockPilot:
     def _max_quote_age(self, mode: str) -> int:
         if mode == "manual":
             return self.settings.manual_max_quote_age_seconds
+        if mode == "review":
+            return 12 * 60 * 60
         return 360
 
     def _score_rejection(self, candidate: Candidate) -> str | None:

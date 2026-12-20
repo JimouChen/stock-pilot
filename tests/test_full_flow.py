@@ -4,6 +4,7 @@ from unittest.mock import patch
 from test_scoring import NOW, make_history, make_quote
 
 from stock_pilot.models import IndustryStats, RankEntry
+from stock_pilot.report import render_text
 from stock_pilot.service import StockPilot
 
 
@@ -84,6 +85,14 @@ class FakeProvider:
         return history + [current]
 
 
+class ReviewProvider(FakeProvider):
+    def __init__(self, settings) -> None:
+        super().__init__(settings)
+        closed_at = NOW.replace(hour=15, minute=3)
+        for quote in self.quotes.values():
+            quote.source_times = {"东方财富": closed_at, "腾讯": closed_at}
+
+
 class FullFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_full_flow_returns_primary_and_alternative(self) -> None:
         pilot = StockPilot(clock=lambda: NOW)
@@ -95,6 +104,34 @@ class FullFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.exclusions["价格不低于50元"], 1)
         self.assertTrue(all(item.quote.price < 50 for item in result.candidates))
         self.assertTrue(all(len(item.quote.source_times) == 2 for item in result.candidates))
+
+    async def _screen_review(self, clock):
+        pilot = StockPilot(clock=lambda: clock)
+        with patch("stock_pilot.service.MarketDataProvider", ReviewProvider):
+            return await pilot.screen("review")
+
+    async def test_review_rejects_intraday_quotes(self) -> None:
+        pilot = StockPilot(clock=lambda: NOW.replace(hour=15, minute=10))
+        with patch("stock_pilot.service.MarketDataProvider", FakeProvider):
+            result = await pilot.screen("review")
+        self.assertIsNone(result.primary)
+        self.assertEqual(result.exclusions["收盘行情未更新"], 4)
+
+    async def test_review_after_close_uses_same_filters(self) -> None:
+        result = await self._screen_review(NOW.replace(hour=15, minute=10))
+        self.assertIsNone(result.fatal_error)
+        self.assertIsNotNone(result.primary)
+        self.assertNotIn("参与条件：", render_text(result))
+        self.assertNotIn("放弃条件：", render_text(result))
+        text = render_text(result)
+        self.assertIn("复盘第 1 名", text)
+        self.assertIn("当日量价", text)
+        self.assertNotIn("竞价量价", text)
+
+    async def test_review_before_close_is_rejected(self) -> None:
+        result = await self._screen_review(NOW.replace(hour=14, minute=59))
+        self.assertEqual(result.fatal_error, "收盘复盘需在 15:00 收盘后执行，不使用盘中数据回算")
+        self.assertIsNone(result.primary)
 
 
 if __name__ == "__main__":

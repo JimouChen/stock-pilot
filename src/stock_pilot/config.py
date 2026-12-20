@@ -22,6 +22,7 @@ class Settings:
     quote_batch_size: int = 80
     manual_max_quote_age_seconds: int = 120
     auto_latest_quote_time: time = time(9, 29, 30)
+    review_earliest_time: time = time(15, 0)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Settings":

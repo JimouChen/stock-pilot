@@ -2,18 +2,24 @@ from html import escape
 
 from .models import Candidate, ScreeningResult
 
+MODE_LABELS = {"auto": "竞价自动", "manual": "盘中实时", "review": "收盘复盘"}
+PRICE_SCORE_LABELS = {"auto": "竞价量价", "manual": "竞价量价", "review": "当日量价"}
+
 
 def render_text(result: ScreeningResult) -> str:
-    mode_label = "竞价自动" if result.mode == "auto" else "盘中实时"
+    mode_label = MODE_LABELS[result.mode]
+    price_label = PRICE_SCORE_LABELS[result.mode]
     lines = [
         f"A 股人气选股｜{result.trade_date.isoformat()}｜{mode_label}",
         f"执行时间：{result.started_at:%Y-%m-%d %H:%M:%S %Z}",
         f"耗时：{(result.finished_at - result.started_at).total_seconds():.2f} 秒",
         f"榜单获取时间：{result.started_at:%H:%M:%S}（榜单源未提供生成时间）",
         "规则：双人气榜前100并集、沪深主板、最新有效价格严格小于50元",
-        "评分：竞价量价30% + 板块效应25% + 近期走势20% + 流动性15% + 热度10%",
-        "",
+        f"评分：{price_label}30% + 板块效应25% + 近期走势20% + 流动性15% + 热度10%",
     ]
+    if result.mode == "review":
+        lines.append("口径：收盘后用全天数据回算，仅用于复盘，不附带参与条件或放弃条件")
+    lines.append("")
     if result.skipped_reason:
         lines.append(f"已跳过：{result.skipped_reason}")
         return "\n".join(lines)
@@ -30,6 +36,8 @@ def render_text(result: ScreeningResult) -> str:
         lines.append(_no_advice(result.mode))
     for index, candidate in enumerate(result.candidates):
         label = "首选" if index == 0 else f"备选 {index}"
+        if result.mode == "review":
+            label = f"复盘第 {index + 1} 名"
         lines.extend(_candidate_lines(label, candidate, result.mode))
     if result.warnings:
         lines.extend(["", "数据警示：", *(f"- {item}" for item in result.warnings)])
@@ -46,7 +54,7 @@ def render_text(result: ScreeningResult) -> str:
             [
                 "",
                 "数据验证：入选股票的最新价、昨收、今开已由东方财富与腾讯交叉验证；榜单来自东方财富和同花顺。",
-                "参与条件仅为观察触发条件，不是无条件买入指令；任一放弃条件出现即取消观察。",
+                _advice_note(result.mode),
             ]
         )
     lines.extend(["", "风险提示：本结果仅为量化研究，不构成收益承诺或个性化投资建议。"])
@@ -57,23 +65,30 @@ def _candidate_lines(label: str, candidate: Candidate, mode: str) -> list[str]:
     quote = candidate.quote
     ranks = "、".join(f"{source}第{rank}名" for source, rank in candidate.ranks.items())
     times = "、".join(f"{source} {stamp:%H:%M:%S}" for source, stamp in quote.source_times.items())
-    amount_label = "盘中累计成交额" if mode == "manual" else "竞价成交额"
-    amount_text = f"{amount_label} {quote.amount / 10000:.2f} 万元"
+    amount_labels = {"auto": "竞价成交额", "manual": "盘中累计成交额", "review": "全天成交额"}
+    price_labels = {"auto": "现价", "manual": "现价", "review": "收盘价"}
+    amount_text = f"{amount_labels[mode]} {quote.amount / 10000:.2f} 万元"
     volume_text = f"成交量 {quote.volume / 10000:.2f} 万股"
+    price_label = price_labels[mode]
+    score_items = (
+        (PRICE_SCORE_LABELS[mode] if key == "竞价量价" else key, value)
+        for key, value in candidate.scores.items()
+    )
+    score_text = "；".join(f"{key} {value:.2f}" for key, value in score_items)
     concept_text = "、".join(candidate.concepts) if candidate.concepts else "同花顺未提供概念标签"
     linked_text = (
         "、".join(candidate.linked_stocks) if candidate.linked_stocks else "人气池内暂无有效联动股"
     )
-    strengths = sorted(candidate.scores.items(), key=lambda item: item[1], reverse=True)[:2]
+    strengths = sorted(score_items, key=lambda item: item[1], reverse=True)[:2]
     reason = "、".join(f"{name} {score:.2f} 分" for name, score in strengths)
     lines = [
         "",
         f"【{label}】{quote.name}（{quote.code}）｜综合 {candidate.total_score:.2f} 分",
-        f"分项：{'；'.join(f'{key} {value:.2f}' for key, value in candidate.scores.items())}",
+        f"分项：{score_text}",
         f"入选理由：{reason}，且全部硬性门槛与双源行情验证通过",
         f"热度：{ranks}",
         (
-            f"行情：现价 {quote.price:.2f} 元，涨幅 {quote.gap_percent:+.2f}%，"
+            f"行情：{price_label} {quote.price:.2f} 元，涨幅 {quote.gap_percent:+.2f}%，"
             f"今开 {quote.open:.2f}，昨收 {quote.previous_close:.2f}，"
             f"涨停/跌停 {quote.limit_up:.2f}/{quote.limit_down:.2f}"
         ),
@@ -89,11 +104,23 @@ def _candidate_lines(label: str, candidate: Candidate, mode: str) -> list[str]:
         f"板块：{candidate.sector_summary}",
         f"概念：{concept_text}",
         f"联动股：{linked_text}",
-        "参与条件：",
-        *(f"  {index}. {text}" for index, text in enumerate(candidate.participation, 1)),
-        "放弃条件：",
-        *(f"  {index}. {text}" for index, text in enumerate(candidate.abandonment, 1)),
     ]
+    if mode == "review":
+        lines.extend(
+            [
+                "复盘说明：以上为收盘数据回算结果，排名不代表次日可参与机会，"
+                "故不输出参与条件与放弃条件。",
+            ]
+        )
+        return lines
+    lines.extend(
+        [
+            "参与条件：",
+            *(f"  {index}. {text}" for index, text in enumerate(candidate.participation, 1)),
+            "放弃条件：",
+            *(f"  {index}. {text}" for index, text in enumerate(candidate.abandonment, 1)),
+        ]
+    )
     return lines
 
 
@@ -114,4 +141,15 @@ font:14px/1.75 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',
 
 
 def _no_advice(mode: str) -> str:
-    return "今天不建议开盘追入" if mode == "auto" else "当前不建议追入"
+    messages = {
+        "auto": "今天不建议开盘追入",
+        "manual": "当前不建议追入",
+        "review": "收盘复盘：当日无满足评分门槛的标的",
+    }
+    return messages[mode]
+
+
+def _advice_note(mode: str) -> str:
+    if mode == "review":
+        return "复盘结果仅用于检验评分口径，不构成次日参与建议。"
+    return "参与条件仅为观察触发条件，不是无条件买入指令；任一放弃条件出现即取消观察。"

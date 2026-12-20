@@ -18,10 +18,9 @@ async def send_result_email(result: ScreeningResult) -> None:
     if not username or not password:
         raise EmailConfigurationError("请配置 SMTP_USERNAME 和 SMTP_PASSWORD 环境变量")
     message = EmailMessage()
-    message["Subject"] = (
-        f"[Stock Pilot] {result.trade_date} "
-        f"{'无合格标的' if not result.primary else '首选 ' + result.primary.quote.name}"
-    )
+    prefix = "收盘复盘｜" if result.mode == "review" else ""
+    outcome = "无合格标的" if not result.primary else "首选 " + result.primary.quote.name
+    message["Subject"] = f"[Stock Pilot] {prefix}{result.trade_date} {outcome}"
     message["From"] = os.environ.get("EMAIL_FROM", username)
     message["To"] = os.environ.get("EMAIL_TO", "neaya1024@qq.com")
     message.set_content(render_text(result))
