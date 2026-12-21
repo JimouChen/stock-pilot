@@ -3,7 +3,7 @@
   "max_price_exclusive": 50.0,
   "min_history_days": 20,
   "min_listing_days": 60,
-  "min_auction_amount": 5000000,
+  "min_auction_amount": 50000000,
   "min_average_amount_20d": 50000000,
   "min_float_market_cap": 1000000000,
   "min_total_score": 60.0,

@@ -2,7 +2,7 @@ import asyncio
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from datetime import datetime, time
+from datetime import date, datetime, time
 from statistics import mean
 
 import chinese_calendar
@@ -13,7 +13,7 @@ from .providers import SHANGHAI, DataSourceError, MarketDataProvider
 from .scoring import completed_bars, score_stock
 
 MAIN_BOARD_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
-MODES = ("auto", "manual", "review")
+MODES = ("auto", "manual", "review", "replay")
 
 
 class StockPilot:
@@ -58,14 +58,17 @@ class StockPilot:
                     provider.eastmoney_ranks(),
                     provider.tonghuashun_ranks(),
                     provider.fetch_index_history(),
-                    provider.fetch_industries(),
+                    provider.fetch_industries(auction=mode == "replay"),
                 )
                 if any("热门行业前20" in stats.source for stats in industries.values()):
                     result.warnings.append(
                         "东方财富全市场行业数据不可用，板块评分已降级为同花顺热门行业前20；"
                         "覆盖之外的股票不参与排名"
+                        + ("，且回放时使用的是收盘涨跌而非竞价涨跌" if mode == "replay" else "")
                     )
-                if not index_history or index_history[-1].date != started_at.date():
+                if mode != "replay" and (
+                    not index_history or index_history[-1].date != started_at.date()
+                ):
                     if mode == "auto":
                         result.fatal_error = "交易日指数行情尚未发布，无法确认当日数据"
                     elif mode == "review":
@@ -73,14 +76,30 @@ class StockPilot:
                     else:
                         result.skipped_reason = "非 A 股交易日或当日行情尚未发布"
                     return result
+                if not index_history:
+                    result.skipped_reason = "指数行情为空，无法确定最近交易日"
+                    return result
                 result.trade_date = index_history[-1].date
+                if provider.history_source == "tencent":
+                    result.warnings.append(
+                        "东方财富历史行情不可用，已改用腾讯日线；历史成交额为按当日均价的估算值"
+                    )
+                if mode == "replay":
+                    result.warnings.append(
+                        f"回放日期 {result.trade_date.isoformat()}：竞价行情取自分时首笔，"
+                        "人气榜排名为当前排名而非当日早盘排名"
+                    )
 
                 ranks, names, concepts = self._merge_universe(east, ths)
                 result.universe_size = len(ranks)
                 main_codes = [code for code in ranks if code.startswith(MAIN_BOARD_PREFIXES)]
                 result.exclusions["非沪深主板"] = len(ranks) - len(main_codes)
-                quotes = await provider.fetch_quotes(main_codes)
-                eligible = self._prefilter(quotes, main_codes, started_at, mode, result)
+                if mode == "replay":
+                    quotes = await provider.fetch_auction_snapshots(main_codes)
+                    eligible = self._replay_filter(quotes, main_codes, result.trade_date, result)
+                else:
+                    quotes = await provider.fetch_quotes(main_codes)
+                    eligible = self._prefilter(quotes, main_codes, started_at, mode, result)
                 if not eligible:
                     result.warnings.append("行情过滤后无合格标的")
                     return result
@@ -105,6 +124,9 @@ class StockPilot:
                     if average_amount < self.settings.min_average_amount_20d:
                         self._exclude(result, "20日流动性不足")
                         continue
+                    if mode == "replay":
+                        per_minute = mean(bar.volume for bar in previous[-5:]) / 240
+                        quote.volume_ratio = quote.volume / per_minute if per_minute > 0 else 0.0
                     industry = industries.get(_normalize_industry(quote.industry))
                     if industry is None:
                         self._exclude(result, "行业数据未覆盖或无法匹配")
@@ -129,6 +151,14 @@ class StockPilot:
                     rejection = self._score_rejection(candidate)
                     if rejection:
                         self._exclude(result, rejection)
+                        result.rejected.append(
+                            (
+                                candidate.total_score,
+                                f"{quote.name}（{quote.code}）",
+                                rejection,
+                                dict(candidate.scores),
+                            )
+                        )
                         continue
                     candidates.append(candidate)
                 candidates.sort(key=lambda item: item.total_score, reverse=True)
@@ -174,6 +204,28 @@ class StockPilot:
                 result.warnings.append(f"其余 {len(validation_warnings) - 10} 条验证异常未展开")
         return eligible
 
+    def _replay_filter(
+        self,
+        quotes: dict[str, Quote],
+        codes: list[str],
+        trade_date: date,
+        result: ScreeningResult,
+    ) -> dict[str, Quote]:
+        eligible: dict[str, Quote] = {}
+        for code in codes:
+            quote = quotes.get(code)
+            if quote is None:
+                self._exclude(result, "行情缺失")
+                continue
+            reason = self._basic_rejection(quote, trade_date)
+            if reason is None and quote.open >= quote.limit_up - 0.001:
+                reason = "一字涨停"
+            if reason:
+                self._exclude(result, reason)
+                continue
+            eligible[code] = quote
+        return eligible
+
     def _quote_rejection(self, quote: Quote, now: datetime, mode: str) -> str | None:
         if quote.verification_errors:
             return "交叉验证失败"
@@ -195,6 +247,18 @@ class StockPilot:
             return "行情过期或时间异常"
         if len(quote.source_times) < 2:
             return "交叉验证失败"
+        if (
+            quote.price >= quote.limit_up - 0.001
+            and quote.open >= quote.limit_up - 0.001
+            and quote.bid1_price >= quote.limit_up - 0.001
+            and quote.bid1_volume > 0
+        ):
+            return "涨停封单不可买"
+        return self._basic_rejection(quote, now.date())
+
+    def _basic_rejection(self, quote: Quote, trade_date: date) -> str | None:
+        if quote.verification_errors:
+            return "交叉验证失败"
         upper_name = quote.name.upper()
         if "ST" in upper_name or "退" in quote.name:
             return "ST或退市整理"
@@ -204,19 +268,10 @@ class StockPilot:
             return "价格不低于50元"
         if (
             quote.listing_date
-            and (now.date() - quote.listing_date).days < self.settings.min_listing_days
+            and (trade_date - quote.listing_date).days < self.settings.min_listing_days
         ):
             return "上市时间不足"
-        if (
-            quote.price >= quote.limit_up - 0.001
-            and quote.open >= quote.limit_up - 0.001
-            and quote.bid1_price >= quote.limit_up - 0.001
-            and quote.bid1_volume > 0
-        ):
-            return "涨停封单不可买"
-        if quote.amount < self.settings.min_auction_amount and (
-            mode == "auto" or now.time() < time(9, 30)
-        ):
+        if quote.amount < self.settings.min_auction_amount:
             return "竞价成交额不足"
         if quote.amount <= 0 or quote.volume <= 0:
             return "停牌或流动性不足"

@@ -11,11 +11,12 @@ def clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
 def range_score(
     value: float, low: float, ideal_low: float, ideal_high: float, high: float
 ) -> float:
-    if value <= low or value >= high:
+    """ideal_high 等于 high 时，超过 ideal_high 的值按满分封顶，不再回落。"""
+    if value <= low or (value >= high and ideal_high < high):
         return 0.0
     if value < ideal_low:
         return (value - low) / (ideal_low - low) * 100
-    if value <= ideal_high:
+    if value <= ideal_high or ideal_high >= high:
         return 100.0
     return (high - value) / (high - ideal_high) * 100
 
@@ -71,14 +72,23 @@ def score_stock(
     amount_score = (
         range_score(auction_ratio, 0.03, 0.20, 1.50, 3.0)
         if intraday
-        else range_score(auction_ratio, 0, 0.02, 0.12, 0.35)
+        else 20 * range_score(auction_ratio, 0, 0.02, 0.12, 0.12)
+        + 25 * logarithmic_score(quote.amount, 10_000_000, 100_000_000)
     )
+    volume_score = (
+        range_score(quote.volume_ratio, 0, 1, 5, 20)
+        if intraday
+        else range_score(quote.volume_ratio, 0, 1, 5, 5)
+    )
+    volume_weight = 20 if intraday else 10
     auction = (
         45 * range_score(quote.gap_percent, -4, 1, 5, 9) / 100
-        + 35 * amount_score / 100
-        + 20 * range_score(quote.volume_ratio, 0, 1, 5, 20) / 100
+        + amount_score / 100
+        + volume_weight * volume_score / 100
     )
     if quote.gap_percent > 7:
+        auction -= 20
+    if quote.gap_percent < -5:
         auction -= 20
 
     liquidity = (
@@ -88,7 +98,7 @@ def score_stock(
     )
 
     rank_values = [101 - rank for rank in ranks.values()]
-    heat = mean(rank_values) + (10 if len(ranks) == 2 else 0)
+    heat = (mean(rank_values) if rank_values else 0.0) + (10 if len(ranks) == 2 else 0)
 
     sector, sector_summary = _sector_score(quote, industry, peers, concept_peers)
     scores = {

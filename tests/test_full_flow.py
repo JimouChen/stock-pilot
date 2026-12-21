@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from test_scoring import NOW, make_history, make_quote
@@ -9,6 +10,8 @@ from stock_pilot.service import StockPilot
 
 
 class FakeProvider:
+    history_source = "eastmoney"
+
     def __init__(self, settings) -> None:
         self.quotes = {
             "000001": make_quote(),
@@ -20,7 +23,7 @@ class FakeProvider:
                 open=10.2,
                 limit_up=11.0,
                 limit_down=9.0,
-                amount=25_000_000,
+                amount=120_000_000,
             ),
             "600000": make_quote(
                 code="600000",
@@ -61,8 +64,18 @@ class FakeProvider:
         current = make_history(self.quotes["000001"], 1)[0]
         return history + [type(current)(NOW.date(), 9.8, 9.8, 9.9, 9.7, 100, 100_000_000, 2, 1)]
 
-    async def fetch_industries(self):
+    async def fetch_industries(self, auction=False):
         return {"银行": IndustryStats("银行", 2.0, 30, 10, 2)}
+
+    async def fetch_auction_snapshots(self, codes):
+        snapshots = {}
+        for code in codes:
+            quote = self.quotes[code]
+            price = quote.open if quote.open > 0 else quote.price
+            snapshots[code] = replace(
+                quote, price=price, open=price, volume_ratio=5.0, verification_errors=[]
+            )
+        return snapshots
 
     async def fetch_quotes(self, codes):
         return {code: self.quotes[code] for code in codes}
@@ -116,6 +129,17 @@ class FullFlowTests(unittest.IsolatedAsyncioTestCase):
             result = await pilot.screen("review")
         self.assertIsNone(result.primary)
         self.assertEqual(result.exclusions["收盘行情未更新"], 4)
+
+    async def test_replay_uses_auction_snapshots_without_time_guards(self) -> None:
+        pilot = StockPilot(clock=lambda: NOW.replace(hour=20, minute=0))
+        with patch("stock_pilot.service.MarketDataProvider", FakeProvider):
+            result = await pilot.screen("replay")
+        self.assertIsNone(result.fatal_error)
+        self.assertIn("回放第 1 名", render_text(result))
+        self.assertNotIn("参与条件：", render_text(result))
+        # 收盘价 50 元的股票在回放中按竞价价（50.00）同样被价格上限淘汰
+        self.assertEqual(result.exclusions["价格不低于50元"], 1)
+        self.assertTrue(all(item.quote.price < 50 for item in result.candidates))
 
     async def test_review_after_close_uses_same_filters(self) -> None:
         result = await self._screen_review(NOW.replace(hour=15, minute=10))

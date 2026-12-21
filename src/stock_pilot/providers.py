@@ -44,6 +44,9 @@ def _normalize_industry(name: str) -> str:
 class MarketDataProvider:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.history_source = "eastmoney"
+        self._pace_lock = asyncio.Lock()
+        self._next_pace_at = 0.0
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.request_timeout_seconds),
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
@@ -61,6 +64,7 @@ class MarketDataProvider:
         last_error: Exception | None = None
         for attempt in range(self.settings.request_retries + 1):
             try:
+                await self._pace(url)
                 response = await self.client.request(method, url, **kwargs)
                 if response.status_code == 429 or response.status_code >= 500:
                     raise httpx.HTTPStatusError(
@@ -74,6 +78,18 @@ class MarketDataProvider:
                     break
                 await asyncio.sleep((0.25 * 2**attempt) + random.random() * 0.1)
         raise DataSourceError(f"请求失败 {url}: {last_error}") from last_error
+
+    async def _pace(self, url: str) -> None:
+        """东方财富对短时间大量请求会直接断连，按固定间隔错开发送。"""
+        if "eastmoney.com" not in url:
+            return
+        async with self._pace_lock:
+            now = asyncio.get_running_loop().time()
+            delay = self._next_pace_at - now
+            wait_until = max(now, self._next_pace_at) + 0.08
+            self._next_pace_at = wait_until
+        if delay > 0:
+            await asyncio.sleep(delay)
 
     async def _json(self, url: str, method: str = "GET", **kwargs: Any) -> dict[str, Any]:
         try:
@@ -233,6 +249,114 @@ class MarketDataProvider:
             verification_errors=errors,
         )
 
+    async def fetch_auction_snapshots(self, codes: list[str]) -> dict[str, Quote]:
+        """用最近交易日分时首笔（即集合竞价成交）还原竞价行情。"""
+        basics = await self.fetch_quotes(codes)
+        semaphore = asyncio.Semaphore(10)
+
+        async def fetch(code: str) -> Quote | None:
+            basic = basics.get(code)
+            if basic is None:
+                return None
+            symbol = self._tencent_symbol(code)
+            east_task = self._json(
+                "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
+                params={
+                    "secid": self._secid(code),
+                    "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                    "iscr": 0,
+                    "ndays": 1,
+                },
+            )
+            tencent_task = self._request(
+                "GET",
+                "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+                params={"code": symbol},
+            )
+            async with semaphore:
+                east_payload, tencent_response = await asyncio.gather(
+                    east_task, tencent_task, return_exceptions=True
+                )
+            if isinstance(east_payload, BaseException) or isinstance(
+                tencent_response, BaseException
+            ):
+                return None
+            try:
+                tencent_payload = tencent_response.json()
+            except ValueError:
+                return None
+            return self._merge_auction(basic, symbol, east_payload, tencent_payload)
+
+        snapshots = await asyncio.gather(*(fetch(code) for code in codes))
+        return {quote.code: quote for quote in snapshots if quote is not None}
+
+    def _merge_auction(
+        self,
+        basic: Quote,
+        symbol: str,
+        east_payload: dict[str, Any],
+        tencent_payload: dict[str, Any],
+    ) -> Quote | None:
+        data = east_payload.get("data") or {}
+        trends = data.get("trends") or []
+        if not trends:
+            return None
+        fields = trends[0].split(",")
+        try:
+            stamp = datetime.strptime(fields[0], "%Y-%m-%d %H:%M").replace(tzinfo=SHANGHAI)
+        except ValueError:
+            return None
+        if stamp.strftime("%H:%M") not in ("09:25", "09:30"):
+            return None
+        price = _number(fields[1])
+        volume = _number(fields[5]) * 100
+        amount = _number(fields[6])
+        previous_close = _number(data.get("preClose"))
+        errors: list[str] = []
+        node = (tencent_payload.get("data") or {}).get(symbol) or {}
+        rows = (node.get("data") or {}).get("data") or []
+        if not rows:
+            errors.append("缺少腾讯分时交叉验证")
+        else:
+            secondary = rows[0].split()
+            checks = (
+                ("竞价价", price, _number(secondary[1]), 0.011),
+                ("竞价成交量", volume, _number(secondary[2]) * 100, volume * 0.01 + 1),
+                ("竞价成交额", amount, _number(secondary[3]), amount * 0.01 + 1),
+            )
+            for label, mine, theirs, tolerance in checks:
+                if mine <= 0 or abs(mine - theirs) > tolerance:
+                    errors.append(f"{label}交叉验证不一致")
+        if previous_close <= 0 or abs(previous_close - basic.previous_close) > 0.011:
+            errors.append("昨收交叉验证不一致")
+        float_shares = basic.float_market_cap / basic.price if basic.price > 0 else 0
+        return Quote(
+            code=basic.code,
+            name=basic.name,
+            price=price,
+            previous_close=previous_close,
+            open=price,
+            high=price,
+            low=price,
+            volume=volume,
+            amount=amount,
+            turnover=volume / float_shares * 100 if float_shares > 0 else 0.0,
+            volume_ratio=0.0,
+            float_market_cap=basic.float_market_cap,
+            listing_date=basic.listing_date,
+            timestamp=stamp,
+            industry=basic.industry,
+            limit_up=basic.limit_up,
+            limit_down=basic.limit_down,
+            bid1_price=0.0,
+            bid1_volume=0.0,
+            ask1_price=0.0,
+            ask1_volume=0.0,
+            source_times={"东方财富分时": stamp, "腾讯分时": stamp},
+            verification_errors=errors,
+        )
+
     @staticmethod
     def _parse_tencent(content: bytes) -> dict[str, dict[str, Any]]:
         text = content.decode("gb18030", errors="replace")
@@ -261,13 +385,13 @@ class MarketDataProvider:
             }
         return result
 
-    async def fetch_industries(self) -> dict[str, IndustryStats]:
+    async def fetch_industries(self, auction: bool = False) -> dict[str, IndustryStats]:
         try:
-            return await self._fetch_eastmoney_industries()
+            return await self._fetch_eastmoney_industries(auction)
         except DataSourceError:
             return await self._fetch_tonghuashun_industries()
 
-    async def _fetch_eastmoney_industries(self) -> dict[str, IndustryStats]:
+    async def _fetch_eastmoney_industries(self, auction: bool = False) -> dict[str, IndustryStats]:
         first_page = await self._fetch_market_page(1)
         first_rows = (first_page.get("data") or {}).get("diff") or []
         total = int(_number((first_page.get("data") or {}).get("total")))
@@ -287,22 +411,33 @@ class MarketDataProvider:
         if any(isinstance(page, Exception) for page in remaining):
             raise DataSourceError("全市场分页行情不完整")
         rows = [*first_rows, *(row for page in remaining for row in page)]
-        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        groups: dict[str, list[float]] = defaultdict(list)
+        source = "东方财富全市场快照（开盘价口径）" if auction else "东方财富全市场快照"
+
+        def change_of(row: dict[str, Any]) -> float | None:
+            if not auction:
+                return _number(row.get("f3")) if row.get("f3") not in (None, "", "-") else None
+            opening, previous = _number(row.get("f17")), _number(row.get("f18"))
+            if opening <= 0 or previous <= 0:
+                return None
+            return (opening / previous - 1) * 100
+
         for row in rows:
             industry = _normalize_industry(str(row.get("f100") or ""))
-            if industry and row.get("f3") not in (None, "", "-"):
-                groups[industry].append(row)
+            change = change_of(row)
+            if industry and change is not None:
+                groups[industry].append(change)
         if not groups:
             raise DataSourceError("全市场行业聚合结果为空")
         result = {}
-        for industry, members in groups.items():
-            changes = [_number(row.get("f3")) for row in members]
+        for industry, changes in groups.items():
             result[industry] = IndustryStats(
                 name=industry,
                 change_percent=round(mean(changes), 4),
                 advancing=sum(change > 0 for change in changes),
                 declining=sum(change < 0 for change in changes),
                 unchanged=sum(change == 0 for change in changes),
+                source=source,
             )
         return result
 
@@ -362,7 +497,7 @@ class MarketDataProvider:
                 "invt": 2,
                 "fid": "f3",
                 "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
-                "fields": "f12,f14,f3,f100",
+                "fields": "f12,f14,f3,f17,f18,f100",
             },
         )
 
@@ -373,6 +508,51 @@ class MarketDataProvider:
         return await self._fetch_history("1.000001", limit)
 
     async def _fetch_history(self, secid: str, limit: int) -> list[Bar]:
+        if self.history_source != "eastmoney":
+            return await self._tencent_history(secid, limit)
+        try:
+            return await self._eastmoney_history(secid, limit)
+        except DataSourceError:
+            self.history_source = "tencent"
+            return await self._tencent_history(secid, limit)
+
+    async def _tencent_history(self, secid: str, limit: int) -> list[Bar]:
+        market, code = secid.split(".")
+        symbol = f"{'sh' if market == '1' else 'sz'}{code}"
+        payload = await self._json(
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+            params={"param": f"{symbol},day,,,{limit},qfq"},
+        )
+        node = (payload.get("data") or {}).get(symbol) or {}
+        rows = node.get("qfqday") or node.get("day") or []
+        if not rows:
+            raise DataSourceError(f"腾讯历史行情为空: {symbol}")
+        bars: list[Bar] = []
+        for values in rows:
+            if len(values) < 6:
+                continue
+            opening, close, high, low = (float(values[index]) for index in range(1, 5))
+            volume = float(values[5]) * 100
+            average_price = (opening + close + high + low) / 4
+            change = (close / bars[-1].close - 1) * 100 if bars else 0.0
+            bars.append(
+                Bar(
+                    date=date.fromisoformat(values[0]),
+                    open=opening,
+                    close=close,
+                    high=high,
+                    low=low,
+                    volume=volume,
+                    amount=volume * average_price,
+                    change_percent=change,
+                    turnover=0.0,
+                )
+            )
+        if not bars:
+            raise DataSourceError(f"腾讯历史行情格式异常: {symbol}")
+        return bars
+
+    async def _eastmoney_history(self, secid: str, limit: int) -> list[Bar]:
         payload = await self._json(
             "https://push2his.eastmoney.com/api/qt/stock/kline/get",
             params={

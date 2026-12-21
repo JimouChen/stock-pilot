@@ -10,7 +10,7 @@ class Settings:
     max_price_exclusive: float = 50.0
     min_history_days: int = 20
     min_listing_days: int = 60
-    min_auction_amount: float = 5_000_000
+    min_auction_amount: float = 50_000_000
     min_average_amount_20d: float = 50_000_000
     min_float_market_cap: float = 1_000_000_000
     min_total_score: float = 60.0
@@ -22,6 +22,7 @@ class Settings:
     quote_batch_size: int = 80
     manual_max_quote_age_seconds: int = 120
     auto_latest_quote_time: time = time(9, 29, 30)
+    auction_run_time: time = time(9, 26, 0)
     review_earliest_time: time = time(15, 0)
 
     @classmethod

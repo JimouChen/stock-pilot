@@ -21,7 +21,7 @@ def make_quote(**overrides) -> Quote:
         high=10.1,
         low=9.9,
         volume=2_000_000,
-        amount=20_000_000,
+        amount=100_000_000,
         turnover=1.0,
         volume_ratio=3.0,
         float_market_cap=5_000_000_000,
@@ -106,6 +106,22 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(range_score(-4, -4, 1, 5, 9), 0)
         self.assertEqual(range_score(3, -4, 1, 5, 9), 100)
         self.assertEqual(range_score(9, -4, 1, 5, 9), 0)
+
+    def test_range_score_caps_when_no_upper_decay_is_configured(self) -> None:
+        self.assertEqual(range_score(54, 0, 1, 5, 5), 100)
+        self.assertEqual(range_score(0.48, 0, 0.02, 0.12, 0.12), 100)
+        self.assertEqual(range_score(0.01, 0, 0.02, 0.12, 0.12), 50)
+
+    def test_small_auction_amount_scores_below_large_one(self) -> None:
+        small = score_stock(
+            make_quote(amount=18_000_000), make_history(make_quote()), {}, (), None, [], [], []
+        )
+        large = score_stock(
+            make_quote(amount=180_000_000), make_history(make_quote()), {}, (), None, [], [], []
+        )
+        self.assertLess(small.scores["竞价量价"], 85)
+        self.assertEqual(large.scores["竞价量价"], 100)
+        self.assertLess(small.scores["竞价量价"], large.scores["竞价量价"])
 
     def test_current_partial_bar_is_excluded_from_historical_average(self) -> None:
         quote = make_quote()

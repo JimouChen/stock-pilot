@@ -95,6 +95,7 @@ class ScreeningResult:
     primary: Candidate | None
     alternatives: list[Candidate]
     warnings: list[str] = field(default_factory=list)
+    rejected: list[tuple[float, str, str, dict[str, float]]] = field(default_factory=list)
     exclusions: dict[str, int] = field(default_factory=dict)
     universe_size: int = 0
     fatal_error: str | None = None
